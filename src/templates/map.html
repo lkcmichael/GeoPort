@@ -2370,13 +2370,21 @@ function setLocationArrows() {
             },
             body: JSON.stringify({}),
         })
-            .then(response => response.text())
+            .then(response => {
+                if (!response.ok) {
+                    return response.json().then(data => {
+                        throw new Error(data.error || 'Failed to set location');
+                    });
+                }
+                return response.text();
+            })
             .then(data => {
                 //displayToast(data); // Display response as a toast
                 console.log('set_location response:', data);
             })
             .catch(error => {
                 console.error('Error setting location:', error);
+                displayToast('Error: ' + error.message);
             });
     }
 
@@ -2389,13 +2397,21 @@ function setLocationArrows() {
             },
             body: JSON.stringify({}),
         })
-            .then(response => response.text())
+            .then(response => {
+                if (!response.ok) {
+                    return response.json().then(data => {
+                        throw new Error(data.error || 'Failed to set location');
+                    });
+                }
+                return response.text();
+            })
             .then(data => {
                 displayToast(data); // Display response as a toast
                 console.log('set_location response:', data);
             })
             .catch(error => {
                 console.error('Error setting location:', error);
+                displayToast('Error: ' + error.message);
             });
     }
 

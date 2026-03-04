@@ -109,6 +109,8 @@ APP_VERSION_NUMBER = "2.3.3"
 APP_VERSION_TYPE = "fuel"
 terminate_tunnel_thread = False
 terminate_location_thread = False
+location_error = None
+location_error_lock = threading.Lock()
 location_threads = []
 timeout = DEFAULT_BONJOUR_TIMEOUT
 
@@ -965,82 +967,94 @@ def mount_developer_image():
         error_message = str(e)
         return jsonify({'error': error_message})
 
+def _set_location_error(msg):
+    global location_error
+    with location_error_lock:
+        location_error = msg
+    logger.error(f"Location error: {msg}")
+
+def _invalidate_rsd_cache(device_udid, conn_type):
+    if device_udid in rsd_data_map:
+        rsd_data_map[device_udid].pop(conn_type, None)
+        logger.warning(f"Invalidated RSD cache for {device_udid}/{conn_type}")
+
 async def set_location_thread(latitude, longitude):
-    global terminate_location_thread
+    global terminate_location_thread, location_error
 
-    try:
-        global rsd_host, rsd_port, udid, ios_version, connection_type
+    max_retries = 3
 
-        if udid in rsd_data_map:
-            if connection_type in rsd_data_map[udid]:
-                rsd_data = rsd_data_map[udid][connection_type]
-                rsd_host = rsd_data['host']
-                rsd_port = rsd_data['port']
+    for attempt in range(1, max_retries + 1):
+        if terminate_location_thread:
+            return
 
-                logger.info(f"RSD in udid mapping is: {rsd_data}")
-                logger.info("RSD already created. Reusing connection")
-                logger.info(f"RSD Data: {rsd_data}")
+        try:
+            global rsd_host, rsd_port, udid, ios_version, connection_type
 
+            if udid not in rsd_data_map or connection_type not in rsd_data_map.get(udid, {}):
+                _set_location_error(f"No RSD connection data for {udid}/{connection_type}")
+                return
 
-                if ios_version is not None and is_major_version_17_or_greater(ios_version):
-                    async with RemoteServiceDiscoveryService((rsd_host, rsd_port)) as sp_rsd:
-                        with DvtSecureSocketProxyService(sp_rsd) as dvt:
-                            LocationSimulation(dvt).set(latitude, longitude)
-                            logger.warning("Location Set Successfully")
-                            #OSUTILS.wait_return()
-                            while not terminate_location_thread:
-                                time.sleep(0.5)
+            rsd_data = rsd_data_map[udid][connection_type]
+            rsd_host = rsd_data['host']
+            rsd_port = rsd_data['port']
 
+            logger.info(f"RSD in udid mapping is: {rsd_data}")
+            logger.info(f"Setting location attempt {attempt}/{max_retries}")
 
-                elif ios_version is not None and not is_major_version_17_or_greater(ios_version):
-                    with DvtSecureSocketProxyService(lockdown=lockdown) as dvt:
-                        LocationSimulation(dvt).clear()
+            if ios_version is not None and is_major_version_17_or_greater(ios_version):
+                async with RemoteServiceDiscoveryService((rsd_host, rsd_port)) as sp_rsd:
+                    with DvtSecureSocketProxyService(sp_rsd) as dvt:
                         LocationSimulation(dvt).set(latitude, longitude)
                         logger.warning("Location Set Successfully")
-                        #await asyncio.wait_for(OSUTILS.wait_return(), timeout=1)  # Adjust timeout as needed
                         while not terminate_location_thread:
                             time.sleep(0.5)
 
-                await asyncio.sleep(1)  # Adjust sleep time according to your requirements
+            elif ios_version is not None and not is_major_version_17_or_greater(ios_version):
+                with DvtSecureSocketProxyService(lockdown=lockdown) as dvt:
+                    LocationSimulation(dvt).clear()
+                    LocationSimulation(dvt).set(latitude, longitude)
+                    logger.warning("Location Set Successfully")
+                    while not terminate_location_thread:
+                        time.sleep(0.5)
 
-    except asyncio.CancelledError:
-        # Handle cancellation gracefully
-        pass
-    except ConnectionResetError as cre:
-        if "[Errno 54] Connection reset by peer" in str(cre):
-            logger.error("The Set Location buffer is full. Try to 'Stop Location' to clear old connections")
-    except Exception as e:
-        logger.error(f"Error setting location: {e}")
+            # Success — clear any previous error and return
+            with location_error_lock:
+                location_error = None
+            return
+
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            logger.error(f"Error setting location (attempt {attempt}/{max_retries}): {e}")
+            _invalidate_rsd_cache(udid, connection_type)
+
+            if attempt < max_retries:
+                # Wait before retry, but check termination flag
+                for _ in range(4):  # 2 seconds total
+                    if terminate_location_thread:
+                        return
+                    time.sleep(0.5)
+            else:
+                _set_location_error(f"Failed after {max_retries} attempts: {e}")
 
 
 # Function to start the set_location_thread in a separate thread
 def start_set_location_thread(latitude, longitude):
-    global terminate_location_thread
+    global terminate_location_thread, location_error
     # Stop existing threads
     stop_set_location_thread()
 
-    # Reset the terminate flag before starting the thread
+    # Reset the terminate flag and error before starting the thread
     terminate_location_thread = False
+    with location_error_lock:
+        location_error = None
 
-
-
-    # Define a helper function to run the async function in the thread
-    async def run_async_function():
-        await set_location_thread(latitude, longitude)
-
-    # Define a function to periodically check if the thread should terminate
-    def check_termination():
-        while not terminate_location_thread:
-            asyncio.run(asyncio.sleep(1))  # Adjust sleep time as needed
-        logger.info("Location Thread Terminated")
-
-    # Create a new thread and start it
-    location_thread = threading.Thread(target=lambda: asyncio.run(run_async_function()))
+    # Create a new daemon thread and start it
+    location_thread = threading.Thread(
+        target=lambda: asyncio.run(set_location_thread(latitude, longitude)),
+        daemon=True
+    )
     location_thread.start()
-
-    # Create a new thread for checking termination
-    termination_thread = threading.Thread(target=check_termination)
-    termination_thread.start()
 
 
 # Function to stop the location thread
@@ -1060,34 +1074,34 @@ def set_location():
         global udid, connection_type
         global ios_version
 
+        # Check for previous location error
+        with location_error_lock:
+            prev_error = location_error
+        if prev_error:
+            return jsonify({'error': f'Previous location error: {prev_error}'}), 500
+
+        # Verify RSD connection data exists for iOS 17+
         if ios_version is not None and is_major_version_17_or_greater(ios_version):
-            # Split the location string into latitude and longitude
+            if udid not in rsd_data_map or connection_type not in rsd_data_map.get(udid, {}):
+                return jsonify({'error': 'No RSD connection. Please reconnect the device.'}), 503
+
             latitude, longitude = location.split()
-
-            #asyncio.run(set_location_thread(latitude, longitude))
             start_set_location_thread(latitude, longitude)
-
             return 'Location set successfully'
 
         elif ios_version is not None and not is_major_version_17_or_greater(ios_version):
             global lockdown
-            # Split the location string into latitude and longitude
             latitude, longitude = location.split()
-
             mount_developer_image()
-            #asyncio.run(set_location_thread(latitude, longitude))
             start_set_location_thread(latitude, longitude)
-
-
             return 'Location set successfully'
 
         else:
-            # Invalid ios_version
-            return jsonify({'error': 'No iOS version present'})
+            return jsonify({'error': 'No iOS version present'}), 400
 
     except Exception as e:
         error_message = str(e)
-        return jsonify({'error': error_message})
+        return jsonify({'error': error_message}), 500
 
 
 @app.route('/stop_location', methods=['POST'])
@@ -1126,6 +1140,15 @@ async def stop_location():
     except Exception as e:
         error_message = str(e)
         return jsonify({'error': error_message})
+
+
+@app.route('/location_status', methods=['GET'])
+def location_status():
+    with location_error_lock:
+        error = location_error
+    if error:
+        return jsonify({'status': 'error', 'message': error}), 500
+    return jsonify({'status': 'ok'})
 
 
 def get_github_version():
